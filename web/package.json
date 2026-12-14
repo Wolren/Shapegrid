@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Shapegrid web application - TypeScript frontend with WebGL renderer",
+  "description": "Shapegrid web application - TypeScript frontend with WebGPU renderer and WebGL fallback",
   "type": "module",
   "main": "dist/app.js",
   "types": "dist/app.d.ts",
@@ -12,6 +12,7 @@
     "build:tsc": "tsc",
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test",
     "preview": "vite preview",
     "clean": "rm -rf dist"
   },

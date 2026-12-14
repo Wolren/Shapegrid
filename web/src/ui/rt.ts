@@ -1,35 +1,33 @@
-// ══════════════════════════════════════════════════════════════════════════════
-// Ray tracing module - WebGLPathTracer integration, RT scene building, loop
-// Extracted from app.ts (file-size governance)
-// ══════════════════════════════════════════════════════════════════════════════
+// Ray tracing module: path tracer scene, loop, denoise blit
 
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
-import { WebGLPathTracer, DenoiseMaterial } from 'three-gpu-pathtracer';
 import { state } from './state';
 import { needsRebuild } from './rebuild';
 import { getEditor } from './editor-state';
 import { updateMeasureOverlay } from './measure';
-import { renderer, camera, scene, mesh, boundaryLine, composer, groundMesh, canvas, coordAxesGroup, cssToRgb01, bgColor, posCamera, buildMesh, applyPostProcessing, setSceneBackground } from './scene';
-import { intensityToColor, activePaletteId } from '../rendering/colors';
+import { renderer, camera, scene, mesh, boundaryLine, composer, groundMesh, canvas, coordAxesGroup, bgColor, posCamera, buildMesh, applyPostProcessing, setSceneBackground, scaleIntensity, isUsingWebGPU, consumeRenderDirty } from './scene';
+import { intensityToRgb01, activePaletteId } from '../rendering/colors';
 
 // ══════════════════════════════════════════════════════════════════════════════
 
 let pathTracer: any = null;
+let DenoiseCtor: any = null;
+let rtLoading: Promise<boolean> | null = null;
 let rtSceneGroup: THREE.Group | null = null;
 let rtTargetSamples = 32;
 let rtReady = false;
 let rtPendingReset = false;
 
-// Ray tracing options - read from DOM controls, kept as module lets so the
-// path tracer loop can consult them without touching ui/state.ts
+// DOM owned ray tracing options live here as module state.
 let rtDenoise = false;
 let rtRenderScale = 1;
 // Denoise blit state (three-gpu-pathtracer DenoiseMaterial is the final pass)
 let denoiseMat: any = null;
 let denoiseQuad: any = null;
 let lastBlitSamples = -1;
+let lastBgCss = '';
 
 /**
  * Lazily create the denoise fullscreen pass. DenoiseMaterial (verified from
@@ -40,8 +38,8 @@ let lastBlitSamples = -1;
  * the last pass to the screen. Defaults: sigma 5.0, kSigma 1.0, threshold 0.03.
  */
 function ensureDenoiseSetup(): void {
-  if (denoiseQuad || !pathTracer) return;
-  denoiseMat = new DenoiseMaterial();
+  if (denoiseQuad || !pathTracer || !DenoiseCtor) return;
+  denoiseMat = new DenoiseCtor();
   denoiseMat.map = pathTracer.target.texture;
   denoiseQuad = new FullScreenQuad(denoiseMat);
 }
@@ -60,28 +58,37 @@ function isRTAvailable(): boolean {
   return rtReady && !!pathTracer;
 }
 
-function initRayTracing(): boolean {
+async function initRayTracing(): Promise<boolean> {
   if (pathTracer) return rtReady;
-  if (!renderer.capabilities.isWebGL2) {
+  // The path tracer runs on a WebGL2 renderer instance only.
+  if (isUsingWebGPU()) {
     rtReady = false;
     return false;
   }
-  try {
-    pathTracer = new WebGLPathTracer(renderer);
-    pathTracer.tiles.set(3, 3);
-    pathTracer.dynamicLowRes = true;
-    pathTracer.lowResScale = 0.15;
-    pathTracer.fadeDuration = 250;
-    pathTracer.minSamples = 3;
-    pathTracer.bounces = state.rayTracingBounces;
-    pathTracer.renderScale = rtRenderScale;
-    rtReady = true;
-  } catch (e) {
-    console.warn('[rt] path tracer init failed:', e);
-    rtReady = false;
-    pathTracer = null;
+  // The path tracer package loads on first ray tracing enable only.
+  if (!rtLoading) {
+    rtLoading = (async () => {
+      try {
+        const mod = await import('three-gpu-pathtracer');
+        DenoiseCtor = mod.DenoiseMaterial;
+        pathTracer = new mod.WebGLPathTracer(renderer as THREE.WebGLRenderer);
+        pathTracer.tiles.set(3, 3);
+        pathTracer.dynamicLowRes = true;
+        pathTracer.lowResScale = 0.15;
+        pathTracer.fadeDuration = 250;
+        pathTracer.minSamples = 3;
+        pathTracer.bounces = state.rayTracingBounces;
+        pathTracer.renderScale = rtRenderScale;
+        rtReady = true;
+      } catch (e) {
+        console.warn('[rt] path tracer init failed:', e);
+        rtReady = false;
+        pathTracer = null;
+      }
+      return rtReady;
+    })();
   }
-  return rtReady;
+  return rtLoading;
 }
 
 /** Build the merged vertex-colored grid geometry for path tracing. */
@@ -117,28 +124,17 @@ function buildRTGridGeometry(): THREE.BufferGeometry {
   const col = new THREE.Color();
   let base = 0;
 
-  const scaleIntensityRT = (raw: number): number => {
-    const clamped = Math.max(0, Math.min(1, raw));
-    switch (state.scaleMode) {
-      case 'sqrt': return Math.sqrt(clamped);
-      case 'cbrt': return Math.cbrt(clamped);
-      case 'log': return clamped <= 0 ? 0 : Math.log(1 + clamped * 9) / Math.log(10);
-      default: return clamped;
-    }
-  };
-
   for (let i = 0; i < cells.length; i++) {
     const cell = cells[i];
     const d = state.cellData[i] || { intensity: 0, count: 0 };
-    const scaled = scaleIntensityRT(d.intensity);
+    const scaled = scaleIntensity(d.intensity);
     const h = Math.max(0.008, scaled * state.heightScale * 0.12 + 0.008);
 
     t.set(cell.cx - 0.5, h / 2, cell.cy - 0.5);
     s.set(sx, h, sx);
     m.compose(t, q, s);
 
-    const css = intensityToColor(scaled, activePaletteId);
-    const [r, g, b] = cssToRgb01(css);
+    const [r, g, b] = intensityToRgb01(scaled, activePaletteId);
     col.setRGB(r, g, b);
 
     for (let j = 0; j < unitVerts; j++) {
@@ -164,7 +160,7 @@ function buildRTGridGeometry(): THREE.BufferGeometry {
 
 function ensureRTEnvironment(): void {
   if (scene.environment) return;
-  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  const pmremGenerator = new THREE.PMREMGenerator(renderer as THREE.WebGLRenderer);
   const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
   scene.environment = envTexture.texture;
   pmremGenerator.dispose();
@@ -249,19 +245,31 @@ async function ensureRTSamples(): Promise<void> {
   if (statusEl) statusEl.textContent = '';
 }
 
+let resizePending = true;
+let resizeObserverOn = false;
+
+function ensureResizeObserver(): void {
+  if (resizeObserverOn) return;
+  resizeObserverOn = true;
+  // Canvas resizes arrive through the observer only.
+  new ResizeObserver(() => { resizePending = true; }).observe(canvas);
+}
+
 function loop() {
   requestAnimationFrame(loop);
-  const pr = renderer.getPixelRatio();
-  const W = canvas.clientWidth, H = canvas.clientHeight;
-  const targetW = Math.floor(W * pr), targetH = Math.floor(H * pr);
-  if (renderer.domElement.width !== targetW || renderer.domElement.height !== targetH) {
+  ensureResizeObserver();
+  if (resizePending) {
+    resizePending = false;
+    const pr = renderer.getPixelRatio();
+    const W = canvas.clientWidth, H = canvas.clientHeight;
     renderer.setSize(W, H, false);
     if (composer) {
       composer.setSize(W * pr, H * pr);
     }
     posCamera();
   }
-  if (needsRebuild()) {
+  const rebuilt = needsRebuild();
+  if (rebuilt) {
     if (isRTAvailable() && state.rayTracingEnabled) {
       rebuildRTScene();
     } else {
@@ -269,50 +277,60 @@ function loop() {
     }
   }
   applyPostProcessing();
-  // Color-managed scene background (works identically in the direct and
-  // composer paths - three.js converts it to the render target's color space)
+  // Managed background converts through the active render target space.
   let bg = bgColor;
   if (!bg) {
     setSceneBackground(new THREE.Color());
     bg = bgColor;
   }
   if (!scene.background) scene.background = bg;
-  if (bg!.getStyle() !== state.background) bg!.set(state.background);
+  const bgChanged = lastBgCss !== state.background;
+  if (bgChanged) {
+    bg!.set(state.background);
+    lastBgCss = state.background;
+  }
+  // Clean frames skip the GPU render entirely.
+  const rtActive = isRTAvailable() && state.rayTracingEnabled && pathTracer;
+  if (!rtActive) {
+    const dirty = rebuilt || bgChanged || consumeRenderDirty();
+    if (!dirty) return;
+    renderer.setClearColor(state.background, 1);
+    const effectsActive = (composer !== null) && (state.bloomEnabled || state.toneMapping !== 0 || state.fogEnabled || state.envMapEnabled);
+    if (effectsActive) {
+      composer!.render();
+    } else {
+      renderer.render(scene, camera);
+    }
+    const editor = getEditor();
+    if (editor.activeMeasurement || editor.measurements.length > 0) {
+      const rect = canvas.getBoundingClientRect();
+      updateMeasureOverlay(camera, rect);
+    }
+    return;
+  }
+
   // Keep the clear color in sync too (used for the underlying RT clear)
   renderer.setClearColor(state.background, 1);
 
   // Ray tracing path - accumulate samples to the quality target
-  if (isRTAvailable() && state.rayTracingEnabled && pathTracer) {
+  if (pathTracer) {
     if (rtPendingReset) {
       pathTracer.reset();
       rtPendingReset = false;
       lastBlitSamples = -1;
     }
+    // Settled accumulation stays presented on canvas.
+    if (!rtDenoise && pathTracer.samples >= state.rayTracingSamples) return;
     if (pathTracer.samples < state.rayTracingSamples) {
       pathTracer.renderSample();
     }
-    // Once accumulation reaches the target, run the denoise final pass
-    // (re-blit only when the sample count changed since the last blit)
+    // Denoise blit follows completed accumulation at the sample target.
     if (rtDenoise && pathTracer.samples >= state.rayTracingSamples && pathTracer.samples !== lastBlitSamples) {
       ensureDenoiseSetup();
       denoiseBlit();
       lastBlitSamples = pathTracer.samples;
     }
     return;
-  }
-
-  // Skip composer when all effects are off - matches original direct render path
-  const effectsActive = (composer !== null) && (state.bloomEnabled || state.toneMapping !== 0 || state.fogEnabled || state.envMapEnabled);
-  if (effectsActive) {
-    composer!.render();
-  } else {
-    renderer.render(scene, camera);
-  }
-  // Update measurement overlay when measuring
-  const editor = getEditor();
-  if (editor.activeMeasurement || editor.measurements.length > 0) {
-    const rect = canvas.getBoundingClientRect();
-    updateMeasureOverlay(camera, rect);
   }
 }
 

@@ -28,7 +28,7 @@
       </svg>
       shapegrid
     </div>
-    <span id="header-meta">boundary-fit activity grid · WebGL renderer</span>
+    <span id="header-meta">boundary-fit activity grid · WebGPU renderer</span>
     <button id="btn-export-config">
       <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
         <path d="M8 1.5a.75.75 0 0 1 .75.75V4.5h2.25a.75.75 0 0 1 0 1.5h-2.25v2.25a.75.75 0 0 1-1.5 0V6H4.75a.75.75 0 0 1 0-1.5H7V2.25A.75.75 0 0 1 7.75 1.5z"/>
@@ -500,7 +500,7 @@
             </select>
           </div>
           <div class="rt-note" style="font-size:9px;color:var(--muted);line-height:1.5;margin-top:4px">
-            Ray tracing replaces the WebGL renderer with GPU path tracing (soft shadows, reflections, global illumination). Bloom and fog are bypassed while active. Requires WebGL2.
+            Ray tracing runs on the WebGL fallback renderer with GPU path tracing (soft shadows, reflections, global illumination). Bloom and fog are bypassed while active.
           </div>
         </div>
 
@@ -651,7 +651,7 @@
     <span style="color:var(--border)">·</span>
     <a href="https://github.com/Wolren/Shapegrid" target="_blank">GitHub</a>
     <span style="color:var(--border)">·</span>
-    <span>boundary-fit · WebGL · Three.js</span>
+    <span>boundary-fit · WebGPU · Three.js</span>
     <span style="margin-left:auto" id="footer-gen"></span>
   </footer>
 

@@ -41,7 +41,7 @@ The core CLI fetches contributions through the GitHub GraphQL API, packs an exac
 - **3D isometric SVG**: extruded columns with floor and side faces, depth sorting, configurable yaw and pitch
 - **Twelve color palettes**: GitHub, warm, cool, mono, neon, forest, sunset, ocean, fire, pastel, arctic, gold, plus custom palettes
 - **Coordinate axes**: longitude and latitude labels with WGS84 cosine correction or Mercator projection for geographic maps
-- **WebGL viewer**: interactive Three.js scene with orbit controls, measure tools, real-time palette switching, and ray-traced export
+- **WebGPU viewer**: interactive Three.js scene with orbit controls, measure tools, and real-time palette switching, with a WebGL fallback renderer and ray-traced export on the WebGL path
 - **GIS dashboard**: 15 draggable overlay widgets (legend, statistics, distribution, timeline, activity, top cells, languages, cell info, scale bar, coordinates, weekday, streak, monthly, geo info, mini map)
 - **Day borders**: empty days render as outline-only cells on light backgrounds
 - **GitHub Actions CI**: regenerates the grid daily or on config change and deploys to GitHub Pages
@@ -102,7 +102,7 @@ Output goes to `dist/`: SVG, PNG, and JSON data files.
 pnpm dev:web
 ```
 
-Opens the interactive WebGL viewer at `http://localhost:3000`.
+Opens the interactive WebGPU viewer at `http://localhost:3000`.
 
 ## CLI reference
 
@@ -161,10 +161,10 @@ The viewport toolbar provides select, pan, measure distance, measure area, zoom 
 
 | Feature | Requirement |
 |---------|-------------|
-| Base 3D viewer | WebGL 1 (all evergreen browsers) |
-| Ray-traced export | WebGL 2, with automatic fallback to the base renderer when unavailable |
+| Base 3D viewer | WebGPU where available, with automatic fallback to a WebGL renderer |
+| Bloom, environment map, and ray-traced export | WebGL 2 path (the fallback renderer) |
 
-The viewer targets current versions of Chrome, Firefox, Edge, and Safari. Software renderers fall back to the base WebGL path with reduced performance.
+The viewer targets current versions of Chrome, Firefox, Edge, and Safari. Browsers without WebGPU use the WebGL renderer, and software renderers fall back to that path with reduced performance.
 
 ## Tech stack
 
@@ -180,14 +180,6 @@ The viewer targets current versions of Chrome, Firefox, Edge, and Safari. Softwa
 | GIS data | TopoJSON (topojson-client) | 3.1 |
 | Widget capture | html2canvas | 1.4.1 |
 | Color pickers | vanilla-colorful | 0.7.2 |
-
-## Technical details
-
-- **Exact-count packing**: cell size is found by binary search. Each candidate size runs a coverage test over the boundary; counting early-exits once the target cell count is reached, and convex boundaries take a fast path that skips per-corner sampling when all bbox corners are inside.
-- **Hex geometry**: pointy-top hexes with circumradius `R = cellSize / 2`. Tiling uses `xStep = sqrt(3) * R` and `yStep = 1.5 * R`, with odd rows offset by `sqrt(3) * R / 2` for proper touching placement.
-- **Coverage threshold**: a cell is included when the fraction of its samples inside the boundary meets `coverageThreshold` (default 0.4). Lower values admit more border cells.
-- **API chunking**: the GitHub GraphQL API caps contribution queries at 365 days. Shapegrid splits longer ranges into 360-day chunks fetched in parallel.
-- **Ray tracing**: the export path uses three-gpu-pathtracer with tiled rendering (3x3), dynamic low-resolution preview, and configurable bounce count and render scale.
 
 ## GitHub Actions CI
 
@@ -228,8 +220,8 @@ Key sections:
 - **GitHub API rate limit**: unauthenticated requests are limited to 60/hour. A `SHAPEGRID_TOKEN` with `read:user` scope raises this to 5,000/hour.
 - **API query window**: the GitHub GraphQL API caps contribution queries at 365 days. Shapegrid splits longer ranges into 360-day chunks, so very long ranges (5+ years) require multiple API calls.
 - **SVG rendering is single-threaded**: large grids (2000+ cells) may take several seconds to generate server-side.
-- **WebGL viewer requires a GPU**: the Three.js preview needs WebGL support. Falls back gracefully on software renderers but performance degrades.
-- **Ray-traced export needs WebGL 2**: browsers or GPUs limited to WebGL 1 fall back to the base renderer for export.
+- **3D viewer requires a GPU**: the Three.js preview prefers WebGPU and falls back to WebGL. Performance degrades on software renderers.
+- **Ray-traced export needs WebGL 2**: the path tracer runs on the WebGL fallback renderer, so browsers limited to WebGL 1 fall back to the base renderer for export. Bloom and the environment map are also WebGL-path only.
 - **Country polygon data is approximate**: built-in country boundaries are simplified for rendering speed and may not match official borders.
 
 ## Contributing

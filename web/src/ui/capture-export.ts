@@ -1,10 +1,6 @@
-// ══════════════════════════════════════════════════════════════════════════════
-// Export capture - final-render composite (3D canvas + widget overlays)
-// Extracted from app.ts (file-size governance)
-// ══════════════════════════════════════════════════════════════════════════════
+// Export capture: final render composite with widget overlays
 
 import * as THREE from 'three';
-import html2canvas from 'html2canvas';
 import { state } from './state';
 import { renderer, camera, scene, composer, posCamera, scaleIntensity } from './scene';
 import { notifyRTViewChanged, ensureRTSamples, isRTAvailable } from './rt';
@@ -51,8 +47,7 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
     });
     gridAabb = { minX: Math.min(...xs), maxX: Math.max(...xs), minZ: Math.min(...zs), maxZ: Math.max(...zs), maxY };
   }
-  // Default export resolution = the webview's own canvas size, so the
-  // export matches what the user sees (blank inputs fall back to it).
+  // Blank export inputs default to the current canvas size.
   const wIn = (document.getElementById('inp-export-w') as HTMLInputElement).value;
   const hIn = (document.getElementById('inp-export-h') as HTMLInputElement).value;
   let w = wIn ? Math.round(+wIn) : Math.round(wrapRect.width);
@@ -71,7 +66,7 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
   // Swap for vertical/portrait
   if (vertical) { const t = w; w = h; h = t; }
 
-  const origW = renderer.domElement.width, origH = renderer.domElement.height;
+  const origClientW = renderer.domElement.clientWidth, origClientH = renderer.domElement.clientHeight;
   const origLeft = camera.left, origRight = camera.right;
   const origTop = camera.top, origBottom = camera.bottom;
 
@@ -111,8 +106,7 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
       right.normalize();
       const up = new THREE.Vector3().crossVectors(right, f);
 
-      // Project every cell's silhouette onto the camera axes: the world AABB
-      // corners overstate the plate and leave visible margins in the column.
+      // Per-cell silhouettes tighten the fitted camera column.
       let halfW = 0, halfH = 0;
       const cellHalf = ((state.grid?.cellSize ?? 1) * (1 - (state.gap ?? 0))) / 2;
       state.grid!.cells.forEach((c, i) => {
@@ -189,9 +183,7 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
     // Widgets: capture each widget DOM subtree and draw it at its position
     const widgets = wrap.querySelectorAll<HTMLElement>('.dashboard-widget');
     const widgetScale = Math.min(Math.max(w / wrapRect.width, 0.5), 3);
-    // The trim bounding box applies to the render itself: seed with the
-    // grid's projected screen-space AABB (computed from the fitted camera),
-    // then union every visible widget rect so nothing clips.
+    // Trim seeds from the grid AABB, widgets extend the box.
     let bbox: { x0: number; y0: number; x1: number; y1: number } = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
     const union = (x0: number, y0: number, x1: number, y1: number) => {
       bbox.x0 = Math.min(bbox.x0, x0); bbox.y0 = Math.min(bbox.y0, y0);
@@ -227,6 +219,8 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
     } else {
       union(0, 0, w, h);
     }
+    // Widget capture loads on first export only.
+    const { default: html2canvas } = await import('html2canvas');
     for (const el of widgets) {
       const r = el.getBoundingClientRect();
       // Skip widgets outside the visible wrap area
@@ -298,7 +292,7 @@ export async function captureFinalRender(): Promise<{ canvas: HTMLCanvasElement;
   } finally {
     // Restore
     document.body.classList.remove('export-mode');
-    renderer.setSize(origW, origH, false);
+    renderer.setSize(origClientW, origClientH, false);
     camera.left = origLeft; camera.right = origRight;
     camera.top = origTop; camera.bottom = origBottom;
     camera.position.x = 0; camera.position.y = 0; camera.position.z = 0;

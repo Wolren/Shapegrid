@@ -1,6 +1,4 @@
-// ══════════════════════════════════════════════════════════════════════════════
 // Color palettes and color utilities
-// ══════════════════════════════════════════════════════════════════════════════
 
 import type { Palette } from '../types';
 
@@ -40,13 +38,39 @@ export function lerpHex(a: string, b: string, t: number): string {
   return '#' + [r, g, bl].map(v => v.toString(16).padStart(2, '0')).join('');
 }
 
+const paletteRgbCache = new Map<string, { ref: string[]; rgb: [number, number, number][] }>();
+
+function paletteRgb(paletteId: string): [number, number, number][] {
+  const p = PALETTES[paletteId] || PALETTES.github;
+  const hit = paletteRgbCache.get(paletteId);
+  if (hit && hit.ref === p.colors) return hit.rgb;
+  const rgb = p.colors.map(c => hexToRgb(c));
+  paletteRgbCache.set(paletteId, { ref: p.colors, rgb });
+  return rgb;
+}
+
+export function intensityToRgb01(intensity: number, paletteId: string): [number, number, number] {
+  const rgb = paletteRgb(paletteId);
+  if (rgb.length < 2) {
+    const c = rgb[0] ?? [0, 0, 0];
+    return [c[0] / 255, c[1] / 255, c[2] / 255];
+  }
+  if (intensity <= 0) {
+    const c = rgb[0];
+    return [c[0] / 255, c[1] / 255, c[2] / 255];
+  }
+  const t0 = Math.min(intensity, 1);
+  const idx = Math.min(Math.floor(t0 * (rgb.length - 1)), rgb.length - 2);
+  const t = t0 * (rgb.length - 1) - idx;
+  const a = rgb[idx], b = rgb[idx + 1];
+  return [(a[0] + (b[0] - a[0]) * t) / 255, (a[1] + (b[1] - a[1]) * t) / 255, (a[2] + (b[2] - a[2]) * t) / 255];
+}
+
 export function intensityToColor(intensity: number, paletteId: string): string {
   const p = PALETTES[paletteId] || PALETTES.github;
   const c = p.colors;
   if (c.length < 2) return c[0] ?? '#000000';
   if (intensity <= 0) return c[0];
-  // Clamp to [0,1] so out-of-range intensities cannot extrapolate past the
-  // last palette stop.
   const t0 = Math.min(intensity, 1);
   const idx = Math.min(Math.floor(t0 * (c.length - 1)), c.length - 2);
   const t = t0 * (c.length - 1) - idx;

@@ -1,15 +1,26 @@
-// ══════════════════════════════════════════════════════════════════════════════
-// Input wiring - settings sliders, toggles, selects wired to state + rebuild
-// Extracted from app.ts (file-size governance)
-// ══════════════════════════════════════════════════════════════════════════════
+// Input wiring: sliders, toggles, selects bound to state
 
 import * as THREE from 'three';
 import { state, updateState } from './state';
 import { computeGrid, loadDemo, loadData } from './data';
 import { fetchAndUpdateLanguages } from './github-langs';
 import { scheduleRebuild } from './rebuild';
-import { posCamera, scene, bloomNode, renderer } from './scene';
+import { posCamera, scene, bloomNode, renderer, isUsingWebGPU, markRenderDirty } from './scene';
 import { initRayTracing, rebuildRTScene, disposeRTScene, denoiseBlit, isRTAvailable, pathTracer, rtDenoise, setRtDenoise, setRtRenderScale, getRtRenderScale, restartRTAccumulation, markRTBlitStale, ensureDenoiseSetup } from './rt';
+
+// WebGPU path disables bloom and env map controls with a tooltip reason.
+export function syncWebGPUEffectsUI(): void {
+  if (!isUsingWebGPU()) return;
+  state.bloomEnabled = false;
+  state.envMapEnabled = false;
+  for (const id of ['inp-bloom', 'inp-bloom-strength', 'inp-bloom-radius', 'inp-bloom-threshold', 'inp-env-map']) {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (!el) continue;
+    el.disabled = true;
+    el.checked = false;
+    el.title = 'Requires the WebGL renderer';
+  }
+}
 
 export function setDaysMode(mode: 'last' | 'years' | 'range') {
   updateState('daysMode', mode);
@@ -99,8 +110,7 @@ export function updateLabels() {
         computeGrid();
         loadDemo();
       }
-      // 'gap' only affects mesh geometry (buildMesh); the cell layout is
-      // gap-independent, so a full grid regen per input event is pure waste.
+      // Gap changes rebuild the mesh only, layout stays fixed.
       if (['yaw', 'pitch'].includes(key)) posCamera();
       else scheduleRebuild();
     });
@@ -167,9 +177,7 @@ export function syncDaysToCount() {
 
 // Also sync when days slider changes
 const daysSlider = document.getElementById('inp-days') as HTMLInputElement;
-// Cap the "Last N days" slider at the day GitHub itself was created
-// (2007-10-19, the first commit), so the whole history is reachable.
-// Computed dynamically so the cap grows with time.
+// Days slider cap starts at the GitHub epoch date.
 const GITHUB_EPOCH_MS = Date.UTC(2007, 9, 19);
 if (daysSlider) {
   daysSlider.max = String(Math.max(365, Math.ceil((Date.now() - GITHUB_EPOCH_MS) / 86400000)));
@@ -225,6 +233,7 @@ if (daysNumInput) {
     }
     renderer.toneMapping = state.toneMapping as THREE.ToneMapping;
     renderer.toneMappingExposure = 1.0;
+    markRenderDirty();
   };
 
   // Bloom toggle
@@ -266,15 +275,15 @@ if (daysNumInput) {
   });
 
   // ── Ray tracing controls ──────────────────────────────────────────────
-  (document.getElementById('inp-ray-tracing') as HTMLInputElement).addEventListener('change', e => {
+  (document.getElementById('inp-ray-tracing') as HTMLInputElement).addEventListener('change', async e => {
     const enabled = (e.target as HTMLInputElement).checked;
     const statusEl = document.getElementById('rt-status');
     if (enabled) {
-      const ok = initRayTracing();
+      const ok = await initRayTracing();
       if (!ok) {
         (e.target as HTMLInputElement).checked = false;
         state.rayTracingEnabled = false;
-        if (statusEl) statusEl.textContent = '· unavailable (WebGL2 required)';
+        if (statusEl) statusEl.textContent = '· unavailable (WebGL renderer required)';
         return;
       }
       state.rayTracingEnabled = true;
@@ -299,8 +308,7 @@ if (daysNumInput) {
     }
     updateLabels();
   });
-  // Denoise toggle - when enabled after the target is already accumulated,
-  // blit immediately so the canvas switches to the denoised image
+  // Late denoise enable blits the accumulated frame immediately.
   (document.getElementById('inp-rt-denoise') as HTMLInputElement).addEventListener('change', e => {
     setRtDenoise((e.target as HTMLInputElement).checked);
     if (rtDenoise && isRTAvailable() && state.rayTracingEnabled && pathTracer.samples >= state.rayTracingSamples) {
@@ -392,8 +400,7 @@ if (daysNumInput) {
   await fetchAndUpdateLanguages();
 });
 
-// Export PNG - capture the FINAL render: 3D view + dashboard widgets, with
-// all editor chrome stripped, matching the CI-rendered output.
+// Export PNG captures the final render without editor chrome.
 
 
 

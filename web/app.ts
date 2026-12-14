@@ -1,21 +1,18 @@
-// ══════════════════════════════════════════════════════════════════════════════
-// Shapegrid - Main Application Entry Point
-// Three.js scene setup, camera controls, and UI wiring
-// ══════════════════════════════════════════════════════════════════════════════
+// Shapegrid entry point: scene setup, controls, UI wiring
 
 import * as THREE from 'three';
 import { exportConfig } from './src/ui/export-config';
 import { showExportPreview, captureFinalRender } from './src/ui/capture-export';
 import { applyTheme, syncThemeInputs, initThemeControls, initThemePresets, initThemeWidgetColors } from './src/ui/theme-system';
 import { loop, notifyRTViewChanged, rtDenoise, getRtRenderScale } from './src/ui/rt';
-import { initThree, posCamera, applyPostProcessing, camera, mesh, canvas, bloomNode } from './src/ui/scene';
+import { initThree, posCamera, applyPostProcessing, camera, mesh, canvas, bloomNode, markRenderDirty } from './src/ui/scene';
 
 import { state, updateState, setPreset } from './src/ui/state';
 import { setActivePalette, buildLegend } from './src/rendering/colors';
 import { loadDemo, computeGrid, setStatus, loadFromUrl, loadFromJson } from './src/ui/data';
 import { initPaletteUI } from './src/ui/palette-ui';
 import { scheduleRebuild } from './src/ui/rebuild';
-import { setDaysMode, buildYearChips, updateLabels, syncToDom, syncDaysToCount } from './src/ui/input-wiring';
+import { setDaysMode, buildYearChips, updateLabels, syncToDom, syncDaysToCount, syncWebGPUEffectsUI } from './src/ui/input-wiring';
 import { populateContinents, renderFeaturedCountries, updateAxesOptionsVisibility } from './src/ui/country-ui';
 import { initCountries } from './src/data/countries';
 import { initToolbar, syncToolbarState } from './src/ui/toolbar';
@@ -24,33 +21,8 @@ import { getEditor, setSelectedCells, cancelMeasurement } from './src/ui/editor-
 import { updateCellInfoWidget } from './src/ui/widget-cell-info';
 import { initWidgetManager } from './src/ui/widget-manager';
 import { renderAllWidgets } from './src/ui/dashboard';
-import './src/ui/widget-legend';
-import './src/ui/widget-stats';
-import './src/ui/widget-languages';
-import './src/ui/widget-cell-info';
-import './src/ui/widget-scale';
-import './src/ui/widget-coords';
-import './src/ui/widget-distribution';
-import './src/ui/widget-timeline';
-import './src/ui/widget-activity';
-import './src/ui/widget-top-cells';
-import './src/ui/widget-weekday';
-import './src/ui/widget-streak';
-import './src/ui/widget-monthly';
-import './src/ui/widget-geo';
-import './src/ui/widget-minimap';
 
-// ══════════════════════════════════════════════════════════════════════════════
-// Three.js Scene
-// ══════════════════════════════════════════════════════════════════════════════
-
-// ══════════════════════════════════════════════════════════════════════════════
-// Ray tracing - GPU path tracing via three-gpu-pathtracer
-// The instanced grid is converted into a merged, vertex-colored geometry
-// (the path tracer does not support InstancedMesh).
-// ══════════════════════════════════════════════════════════════════════════════
-// Camera drag controls
-// ══════════════════════════════════════════════════════════════════════════════
+// Camera drag controls and scene interaction handlers
 
 let drag = { active: false, lx: 0, ly: 0 };
 
@@ -74,12 +46,11 @@ canvas.addEventListener('wheel', e => {
   camera.left = -state.zoom * asp / 2; camera.right = state.zoom * asp / 2;
   camera.top = state.zoom / 2; camera.bottom = -state.zoom / 2;
   camera.updateProjectionMatrix();
+  markRenderDirty();
   notifyRTViewChanged();
 }, { passive: false });
 
-// ══════════════════════════════════════════════════════════════════════════════
 // Tooltip on canvas hover
-// ══════════════════════════════════════════════════════════════════════════════
 
 const raycaster = new THREE.Raycaster();
 const mouse = new THREE.Vector2();
@@ -125,9 +96,7 @@ canvas.addEventListener('mousemove', e => {
 });
 canvas.addEventListener('mouseleave', () => tooltip.classList.remove('visible'));
 
-// ══════════════════════════════════════════════════════════════════════════════
-// Measurement tool - click handling on canvas
-// ══════════════════════════════════════════════════════════════════════════════
+// Measurement tool click handling on canvas
 
 let measureDragActive = false;
 
@@ -182,17 +151,10 @@ window.addEventListener('keydown', e => {
   }
 });
 
-// Exposed for headless export (render-png-ci.js): produces the same output as
-// the Export button - default resolution = canvas size (1350x833), trimmed to
-// the union bounding box of grid + widgets from all sides.
+// Headless export entry matches the Export button output.
 (window as unknown as Record<string, unknown>).captureFinalRender = captureFinalRender;
 
-// ══════════════════════════════════════════════════════════════════════════════
-// Export Config JSON
-// ══════════════════════════════════════════════════════════════════════════════
-
-// Days mode toggle
-// Export Config button
+// Export config JSON download and load handlers
 (document.getElementById('btn-export-config') as HTMLButtonElement).addEventListener('click', exportConfig);
 
 const configFileInput = document.createElement('input');
@@ -216,6 +178,7 @@ configFileInput.addEventListener('change', () => {
         throw new Error('Not a valid Shapegrid config: missing grid data');
       }
       loadFromJson(data);
+      syncWebGPUEffectsUI();
       applyTheme();
       syncThemeInputs();
       buildYearChips();
@@ -263,20 +226,40 @@ document.querySelectorAll('.boundary-tab').forEach(tab => {
   });
 });
 
+// Widget modules load during bootstrap only.
+async function loadWidgetModules(): Promise<void> {
+  await Promise.all([
+    import('./src/ui/widget-legend'),
+    import('./src/ui/widget-stats'),
+    import('./src/ui/widget-languages'),
+    import('./src/ui/widget-scale'),
+    import('./src/ui/widget-coords'),
+    import('./src/ui/widget-distribution'),
+    import('./src/ui/widget-timeline'),
+    import('./src/ui/widget-activity'),
+    import('./src/ui/widget-top-cells'),
+    import('./src/ui/widget-weekday'),
+    import('./src/ui/widget-streak'),
+    import('./src/ui/widget-monthly'),
+    import('./src/ui/widget-geo'),
+    import('./src/ui/widget-minimap'),
+  ]);
+}
+
 // Country search
 async function bootstrap() {
   const overlay = document.getElementById('overlay')!;
   const overlayText = document.getElementById('overlay-text')!;
 
   try {
-    overlayText.textContent = 'Initialising WebGL…';
+    overlayText.textContent = 'Initialising renderer…';
     
     // Check canvas exists
     if (!canvas) {
       throw new Error('Canvas element #canvas-main not found');
     }
     
-    initThree();
+    await initThree();
     loop();
 
     // Set default slider values to match state
@@ -323,6 +306,8 @@ async function bootstrap() {
     setCheckboxValue('inp-include-org', state.includeOrgRepos);
     const orgInput = document.getElementById('inp-org-name') as HTMLInputElement;
     if (orgInput) orgInput.value = state.orgName;
+
+    syncWebGPUEffectsUI();
 
     // Initialize post-processing on first frame
     setTimeout(() => {
@@ -376,11 +361,10 @@ async function bootstrap() {
     });
 
     // Render dashboard widgets
+    await loadWidgetModules();
     renderAllWidgets();
 
-    // ── Editor panel initialisation ────────────────────────────────────────
-
-    // Toolbar - with action callbacks
+    // Editor panel initialisation and toolbar setup
     initToolbar({
       zoomToFit: () => {
         if (!state.grid || state.grid.cells.length === 0) return;
@@ -392,6 +376,7 @@ async function bootstrap() {
         camera.left = -state.zoom * asp / 2; camera.right = state.zoom * asp / 2;
         camera.top = state.zoom / 2; camera.bottom = -state.zoom / 2;
         camera.updateProjectionMatrix();
+        markRenderDirty();
       },
       resetCamera: () => {
         state.yaw = 30; state.pitch = 45; state.zoom = 1.3;

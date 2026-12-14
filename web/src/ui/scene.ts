@@ -1,7 +1,4 @@
-// ══════════════════════════════════════════════════════════════════════════════
-// Scene module - Three.js setup, mesh/coord-axes building, camera, lighting
-// Extracted from app.ts (file-size governance)
-// ══════════════════════════════════════════════════════════════════════════════
+// Scene module: setup, mesh building, camera, lighting
 
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -11,24 +8,63 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { state } from './state';
 import { getEditor } from './editor-state';
-import { intensityToColor, colToHex, activePaletteId } from '../rendering/colors';
+import { intensityToRgb01, colToHex, activePaletteId } from '../rendering/colors';
+import type { WebGPURenderer } from 'three/webgpu';
 
 const canvas = document.getElementById('canvas-main') as HTMLCanvasElement;
-let renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.OrthographicCamera;
+let renderer: THREE.WebGLRenderer | WebGPURenderer, scene: THREE.Scene, camera: THREE.OrthographicCamera;
+let usingWebGPU = false;
+
+export function isUsingWebGPU(): boolean {
+  return usingWebGPU;
+}
+
+let renderDirtyFlag = true;
+
+export function markRenderDirty(): void {
+  renderDirtyFlag = true;
+}
+
+export function consumeRenderDirty(): boolean {
+  const dirty = renderDirtyFlag;
+  renderDirtyFlag = false;
+  return dirty;
+}
 let dirLight: THREE.DirectionalLight, mesh: THREE.InstancedMesh | null, boundaryLine: THREE.LineLoop | null;
 let groundMesh: THREE.Mesh;
 let coordAxesGroup: THREE.Group | null;
 let composer: EffectComposer | null = null;
-// Color-managed background - required for the composer path: the EffectComposer
-// renders into a linear HDR target, and a raw clear color (sRGB) would be
-// re-encoded by OutputPass, brightening dark backgrounds to grey.
+// Composer output pass encodes managed colors, raw clears brighten.
 let bgColor: THREE.Color | null = null;
 
-function initThree() {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
+async function initThree(): Promise<void> {
+  // WebGPU stays the main path whenever the browser exposes a GPU adapter.
+  let gpuRenderer: WebGPURenderer | null = null;
+  if ('gpu' in navigator) {
+    try {
+      const webgpu = await import('three/webgpu');
+      const candidate = new webgpu.WebGPURenderer({ canvas, antialias: true, alpha: false });
+      await candidate.init();
+      const backend = candidate.backend as { isWebGPUBackend?: boolean };
+      if (backend.isWebGPUBackend) gpuRenderer = candidate;
+    } catch (e) {
+      console.warn('[scene] WebGPU init failed, falling back to WebGL:', e);
+    }
+  }
+  if (gpuRenderer) {
+    renderer = gpuRenderer;
+    usingWebGPU = true;
+    composer = null;
+    bloomNode = null;
+  } else {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
+    usingWebGPU = false;
+  }
+  (window as unknown as Record<string, unknown>).shapegridRendererBackend = usingWebGPU ? 'webgpu' : 'webgl2';
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // PCFSoftShadowMap exists on the WebGL path only.
+  renderer.shadowMap.type = usingWebGPU ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 
   scene = new THREE.Scene();
 
@@ -55,19 +91,21 @@ function initThree() {
   groundMesh.receiveShadow = true;
   scene.add(groundMesh);
 
-  // Post-processing pipeline
-  composer = new EffectComposer(renderer);
-  composer.addPass(new RenderPass(scene, camera));
-  const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(canvas.clientWidth, canvas.clientHeight),
-    state.bloomStrength,
-    state.bloomRadius,
-    state.bloomThreshold
-  );
-  bloomPass.strength = state.bloomEnabled ? state.bloomStrength : 0;
-  bloomNode = bloomPass;
-  composer.addPass(bloomPass);
-  composer.addPass(new OutputPass());
+  // The EffectComposer chain stays on the WebGL fallback path only.
+  if (!usingWebGPU) {
+    composer = new EffectComposer(renderer as THREE.WebGLRenderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(canvas.clientWidth, canvas.clientHeight),
+      state.bloomStrength,
+      state.bloomRadius,
+      state.bloomThreshold
+    );
+    bloomPass.strength = state.bloomEnabled ? state.bloomStrength : 0;
+    bloomNode = bloomPass;
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+  }
 }
 
 function posCamera() {
@@ -87,6 +125,8 @@ function posCamera() {
   camera.left = -fs * asp / 2; camera.right = fs * asp / 2;
   camera.top = fs / 2; camera.bottom = -fs / 2;
   camera.updateProjectionMatrix();
+  // Camera moves mark the next frame dirty.
+  renderDirtyFlag = true;
 }
 
 function scaleIntensity(raw: number): number {
@@ -99,16 +139,11 @@ function scaleIntensity(raw: number): number {
   }
 }
 
-// Fast '#rrggbb' → [0..1] rgb, replacing colToHex() in the per-cell hot loops.
-// colToHex allocates a 1×1 canvas + 2D context + getImageData per call
-// (~0.05–0.3ms each) - pure waste at thousands of cells, and intensityToColor
-// always returns a hex string. Falls back to colToHex for any non-hex color.
-const HEX6_RE = /^#([0-9a-f]{6})$/i;
+// Hex colors parse through one integer read per channel group.
 function cssToRgb01(css: string): [number, number, number] {
-  const m = HEX6_RE.exec(css);
-  if (m) {
-    const v = parseInt(m[1], 16);
-    return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+  if (css.length === 7 && css.charCodeAt(0) === 35) {
+    const v = parseInt(css.slice(1), 16);
+    if (Number.isFinite(v)) return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
   }
   return colToHex(css);
 }
@@ -124,25 +159,13 @@ function buildMesh() {
   const hs = state.heightScale;
   const gap = state.gap;
 
-  // Apply intensity scaling
-  const scaleIntensity = (raw: number): number => {
-    const clamped = Math.max(0, Math.min(1, raw));
-    switch (state.scaleMode) {
-      case 'sqrt': return Math.sqrt(clamped);
-      case 'cbrt': return Math.cbrt(clamped);
-      case 'log': return clamped <= 0 ? 0 : Math.log(1 + clamped * 9) / Math.log(10);
-      default: return clamped;
-    }
-  };
-
   // Geometry
   let geo: THREE.BufferGeometry;
   if (gridType === 'square') {
     const s = cellSize * (1 - gap);
     geo = new THREE.BoxGeometry(s, 1, s);
   } else {
-    // Hex grid from genHex has center-to-center distance = cs.
-    // For touching: r * sqrt(3) = cs  →  r = cs / sqrt(3)
+    // Touching hex radius equals cell size over root three.
     const r = cellSize / Math.sqrt(3) * (1 - gap);
     geo = new THREE.CylinderGeometry(r, r, 1, 6);
   }
@@ -163,8 +186,7 @@ function buildMesh() {
     dummy.updateMatrix();
     mesh!.setMatrixAt(i, dummy.matrix);
 
-    const css = intensityToColor(scaled, activePaletteId);
-    const [r, g, b] = cssToRgb01(css);
+    const [r, g, b] = intensityToRgb01(scaled, activePaletteId);
     col.setRGB(r, g, b);
     mesh!.setColorAt(i, col);
   });
@@ -215,10 +237,7 @@ function formatCoord(value: number, isLat: boolean): string {
   return `${absVal.toFixed(1)}°${dir}`;
 }
 
-// Cache key of the last-built axes - buildMesh calls buildCoordAxes() on every
-// rebuild, but the axes only depend on a handful of state fields (not gap,
-// height, palette, cellData). Skipping unchanged rebuilds avoids re-creating
-// all the tick-line geometries and canvas label textures on every mesh change.
+// Axes rebuild from this cache key on mesh changes.
 let coordAxesKey = '';
 
 function buildCoordAxes() {
@@ -279,8 +298,7 @@ function buildCoordAxes() {
   const top = -normH / 2;
   const bottom = normH / 2;
 
-  // X offset moves things horizontally, Y offset moves things vertically
-  // Both axes share the same corner point so they stay connected as an L
+// Both axes share one corner point as an L shape.
   const cornerX = left - (isOutside ? yOff : -yOff);
   const cornerZ = bottom + (isOutside ? xOff : -xOff);
 
@@ -379,9 +397,9 @@ function applyPostProcessing() {
   // Tone mapping
   renderer.toneMapping = state.toneMapping as THREE.ToneMapping;
   renderer.toneMappingExposure = 1.0;
-  // Environment map - toggle visibility
-  if (state.envMapEnabled && !scene.environment) {
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  // Environment map generation stays on the WebGL fallback path only.
+  if (state.envMapEnabled && !scene.environment && !usingWebGPU) {
+    const pmremGenerator = new THREE.PMREMGenerator(renderer as THREE.WebGLRenderer);
     pmremGenerator.compileCubemapShader();
     // Use a simple neutral env map
     const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -393,8 +411,7 @@ function applyPostProcessing() {
 }
 
 
-// RT and capture assign the scene background - expose a setter (imported
-// bindings cannot be reassigned).
+// Setter exposes background assignment across module boundaries.
 export function setSceneBackground(color: THREE.Color | null): void {
   bgColor = color;
 }
